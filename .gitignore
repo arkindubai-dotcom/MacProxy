@@ -1,0 +1,11 @@
+# macOS
+.DS_Store
+
+# Xcode
+MacProxyApp/MacProxyApp.xcodeproj/xcuserdata/
+MacProxyApp/MacProxyApp.xcodeproj/project.xcworkspace/xcuserdata/
+MacProxyApp/build/
+MacProxyApp/DerivedData/
+
+# Go
+MacProxyCore/vendor/

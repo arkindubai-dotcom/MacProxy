@@ -1,0 +1,23 @@
+version: '3.8'
+
+services:
+  # The Backend Proxy Server (simulating your remote VPS)
+  macproxy-server:
+    build: .
+    command: ["server"]
+    ports:
+      - "8080:8080"
+    restart: always
+
+  # The Local Test Client (simulating the Mac client)
+  macproxy-client:
+    build: .
+    command: ["client"]
+    ports:
+      - "1080:1080"
+    environment:
+      # In this Docker Compose network, we tell the client to connect to the server container
+      - SERVER_ADDRESS=macproxy-server:8080 
+    depends_on:
+      - macproxy-server
+    restart: always
