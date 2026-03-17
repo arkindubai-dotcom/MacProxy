@@ -30,6 +30,42 @@ class ProxyManager: ObservableObject {
         }
     }
     
+    // MARK: - System Proxy
+    
+    /// Set or clear the macOS system SOCKS5 proxy on all active network services
+    private func setSystemProxy(enabled: Bool) {
+        // Get list of active network services
+        let listTask = Process()
+        listTask.launchPath = "/usr/sbin/networksetup"
+        listTask.arguments = ["-listallnetworkservices"]
+        let pipe = Pipe()
+        listTask.standardOutput = pipe
+        try? listTask.run()
+        listTask.waitUntilExit()
+        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        
+        // Filter out the header line and disabled services (marked with *)
+        let services = output.components(separatedBy: "\n")
+            .dropFirst()
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("*") }
+        
+        for service in services {
+            let t = Process()
+            t.launchPath = "/usr/sbin/networksetup"
+            if enabled {
+                t.arguments = ["-setsocksfirewallproxy", service, "127.0.0.1", "1080"]
+            } else {
+                t.arguments = ["-setsocksfirewallproxystate", service, "off"]
+            }
+            try? t.run()
+            t.waitUntilExit()
+        }
+        print("[ProxyManager] System SOCKS5 proxy \(enabled ? "enabled" : "disabled") for: \(services.joined(separator: ", "))")
+    }
+    
+    // MARK: - Setup
+    
     /// First remove any stale NETunnelProviderManager configs, then load NETransparentProxyManager
     func cleanupAndLoad() {
         NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, error in
@@ -63,7 +99,9 @@ class ProxyManager: ObservableObject {
             let bundleID = "com.narkasa.demo.ProxyExtension"
             print("[INFO] Found \(managers?.count ?? 0) NETransparentProxyManager(s)")
             
-            if let existingManager = managers?.first(where: { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == bundleID }) {
+            if let existingManager = managers?.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == bundleID
+            }) {
                 self?.manager = existingManager
                 print("[INFO] Using existing manager")
             } else {
@@ -71,13 +109,11 @@ class ProxyManager: ObservableObject {
                 let newManager = NETransparentProxyManager()
                 let config = NETunnelProviderProtocol()
                 config.providerBundleIdentifier = bundleID
-                config.serverAddress = "1.2.3.4" // Non-loopback placeholder
+                config.serverAddress = "1.2.3.4"
                 config.providerConfiguration = ["mode": "transparent" as NSString]
-                
                 newManager.protocolConfiguration = config
                 newManager.localizedDescription = "MacProxy Transparent Proxy"
                 newManager.isEnabled = true
-                
                 newManager.saveToPreferences { error in
                     if let error = error {
                         print("[ERROR] saveToPreferences: \(error)")
@@ -94,19 +130,17 @@ class ProxyManager: ObservableObject {
         }
     }
     
+    // MARK: - Toggle
+    
     func toggle() {
-        if isEnabled {
-            stop()
-        } else {
-            start()
-        }
+        if isEnabled { stop() } else { start() }
     }
     
     private func start() {
-        guard let manager = manager else { 
+        guard let manager = manager else {
             print("[WARN] Manager not ready, reloading...")
             loadManager()
-            return 
+            return
         }
         
         DispatchQueue.main.async { self.statusText = "正在请求启动..." }
@@ -117,7 +151,6 @@ class ProxyManager: ObservableObject {
                 DispatchQueue.main.async { self?.statusText = "加载配置失败" }
                 return
             }
-            
             manager.isEnabled = true
             manager.saveToPreferences { error in
                 if let error = error {
@@ -125,11 +158,14 @@ class ProxyManager: ObservableObject {
                     DispatchQueue.main.async { self?.statusText = "保存配置失败" }
                     return
                 }
-                
-                manager.loadFromPreferences { error in
+                manager.loadFromPreferences { [weak self] _ in
                     do {
                         print("[INFO] Starting VPN Tunnel...")
                         try manager.connection.startVPNTunnel()
+                        // Auto-enable system SOCKS5 proxy (for WebRTC leak prevention)
+                        DispatchQueue.global(qos: .utility).async {
+                            self?.setSystemProxy(enabled: true)
+                        }
                     } catch {
                         print("[ERROR] startVPNTunnel: \(error)")
                         DispatchQueue.main.async {
@@ -144,13 +180,17 @@ class ProxyManager: ObservableObject {
     private func stop() {
         DispatchQueue.main.async { self.statusText = "正在停止..." }
         manager?.connection.stopVPNTunnel()
+        // Auto-disable system SOCKS5 proxy
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.setSystemProxy(enabled: false)
+        }
     }
+    
+    // MARK: - Status
     
     func refreshStatus() {
         guard let connection = manager?.connection else { return }
-        
         print("[STATUS] Connection status: \(connection.status.rawValue)")
-        
         DispatchQueue.main.async {
             switch connection.status {
             case .connected:

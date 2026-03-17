@@ -19,7 +19,7 @@ var (
 	serverConn    net.Conn
 	yamuxSession  *yamux.Session
 	sessionMutex  sync.Mutex
-	serverAddress = "host.docker.internal:8080" // When running in docker, connect to host (or the server container directly)
+	serverAddress = "136.109.162.167:8080" // Remote VPS server
 )
 
 func main() {

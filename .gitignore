@@ -9,3 +9,4 @@ MacProxyApp/DerivedData/
 
 # Go
 MacProxyCore/vendor/
+MacProxyCore/macproxy-server

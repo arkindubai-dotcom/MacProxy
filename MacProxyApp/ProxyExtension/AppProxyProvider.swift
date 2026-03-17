@@ -36,7 +36,27 @@ class AppProxyProvider: NETransparentProxyProvider {
         )
         
         settings.includedNetworkRules = [includeAllTCP]
-        settings.excludedNetworkRules = [excludeLocal]
+        
+        // Build exclusion list: localhost, VPS server, private/LAN ranges, link-local
+        func makeExcludeRule(_ host: String, prefix: Int) -> NENetworkRule {
+            NENetworkRule(
+                remoteNetwork: NWHostEndpoint(hostname: host, port: "0"),
+                remotePrefix: prefix,
+                localNetwork: nil,
+                localPrefix: 0,
+                protocol: .TCP,
+                direction: .outbound
+            )
+        }
+        
+        settings.excludedNetworkRules = [
+            makeExcludeRule("127.0.0.0", prefix: 8),       // loopback
+            makeExcludeRule("136.109.162.167", prefix: 32), // VPS itself (avoid loop)
+            makeExcludeRule("10.0.0.0", prefix: 8),         // RFC1918 class A
+            makeExcludeRule("172.16.0.0", prefix: 12),      // RFC1918 class B
+            makeExcludeRule("192.168.0.0", prefix: 16),     // RFC1918 class C (LAN)
+            makeExcludeRule("169.254.0.0", prefix: 16),     // link-local IPv4
+        ]
         
         setTunnelNetworkSettings(settings) { error in
             if let error = error {
@@ -63,11 +83,10 @@ class AppProxyProvider: NETransparentProxyProvider {
         
         os_log(.default, log: log, "INTERCEPTED %{public}@:%{public}@", endpoint.hostname, endpoint.port)
         
-        // Connect DIRECTLY to the target using createTCPConnection (bypasses our proxy).
-        // NOTE: SOCKS5 mode doesn't work when Go Server is on the same Mac because
-        // the server's outbound connections get re-intercepted by our proxy (loop).
-        // When the Go Server runs on a REMOTE machine, switch back to SOCKS5 mode.
-        let conn = createTCPConnection(to: endpoint, enableTLS: false, tlsParameters: nil, delegate: nil)
+        // Connect to local Go Client via SOCKS5 (Go Client tunnels to remote VPS)
+        // createTCPConnection bypasses our own proxy to avoid interception loop
+        let socks5Endpoint = NWHostEndpoint(hostname: "127.0.0.1", port: "1080")
+        let conn = createTCPConnection(to: socks5Endpoint, enableTLS: false, tlsParameters: nil, delegate: nil)
         
         observeConnection(conn, flow: tcpFlow, target: endpoint)
         return true
@@ -76,23 +95,65 @@ class AppProxyProvider: NETransparentProxyProvider {
     private func observeConnection(_ conn: NWTCPConnection, flow: NEAppProxyTCPFlow, target: NWHostEndpoint) {
         switch conn.state {
         case .connected:
-            os_log(.default, log: log, "CONNECTED %{public}@:%{public}@", target.hostname, target.port)
-            // Directly pump data (no SOCKS5 handshake needed)
-            flow.open(withLocalEndpoint: nil) { [weak self] error in
-                if let error = error {
-                    os_log(.error, log: log, "flow open err: %{public}@", error.localizedDescription)
-                    conn.cancel(); return
-                }
-                self?.pumpFlowToConn(flow: flow, conn: conn)
-                self?.pumpConnToFlow(conn: conn, flow: flow)
-            }
+            os_log(.default, log: log, "SOCKS5 ready, handshake for %{public}@:%{public}@", target.hostname, target.port)
+            performSOCKS5Handshake(flow: flow, conn: conn, target: target)
         case .cancelled, .disconnected:
-            os_log(.error, log: log, "conn failed %{public}@:%{public}@ state: %{public}d", target.hostname, target.port, conn.state.rawValue)
+            os_log(.error, log: log, "SOCKS5 conn failed state: %{public}d", conn.state.rawValue)
             flow.closeReadWithError(nil)
             flow.closeWriteWithError(nil)
         default:
             DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { [weak self] in
                 self?.observeConnection(conn, flow: flow, target: target)
+            }
+        }
+    }
+    
+    // MARK: - SOCKS5 Handshake
+    
+    private func performSOCKS5Handshake(flow: NEAppProxyTCPFlow, conn: NWTCPConnection, target: NWHostEndpoint) {
+        conn.write(Data([0x05, 0x01, 0x00])) { error in
+            if let error = error {
+                os_log(.error, log: log, "S5 init err: %{public}@", error.localizedDescription)
+                flow.closeReadWithError(error); return
+            }
+            conn.readMinimumLength(2, maximumLength: 2) { data, error in
+                guard error == nil, let data = data, data.count == 2, data[0] == 0x05, data[1] == 0x00 else {
+                    os_log(.error, log: log, "S5 auth fail: %{public}@", String(describing: error))
+                    flow.closeReadWithError(nil); conn.cancel(); return
+                }
+                
+                // CONNECT request: [ver=5, cmd=1, rsv=0, atyp=DOMAIN]
+                var req = Data([0x05, 0x01, 0x00, 0x03])
+                let hostname = target.hostname.data(using: .utf8)!
+                req.append(UInt8(hostname.count))
+                req.append(hostname)
+                let port = UInt16(target.port) ?? 80
+                req.append(UInt8(port >> 8))
+                req.append(UInt8(port & 0xFF))
+                
+                conn.write(req) { error in
+                    if let error = error {
+                        os_log(.error, log: log, "S5 connect err: %{public}@", error.localizedDescription)
+                        flow.closeReadWithError(error); conn.cancel(); return
+                    }
+                    conn.readMinimumLength(10, maximumLength: 10) { [weak self] data, error in
+                        guard error == nil, let data = data, data.count >= 2, data[1] == 0x00 else {
+                            os_log(.error, log: log, "S5 rejected: %{public}@", String(describing: error))
+                            flow.closeReadWithError(nil); conn.cancel(); return
+                        }
+                        
+                        os_log(.default, log: log, "SOCKS5_OK %{public}@:%{public}@", target.hostname, target.port)
+                        
+                        flow.open(withLocalEndpoint: nil) { error in
+                            if let error = error {
+                                os_log(.error, log: log, "flow open err: %{public}@", error.localizedDescription)
+                                conn.cancel(); return
+                            }
+                            self?.pumpFlowToConn(flow: flow, conn: conn)
+                            self?.pumpConnToFlow(conn: conn, flow: flow)
+                        }
+                    }
+                }
             }
         }
     }
