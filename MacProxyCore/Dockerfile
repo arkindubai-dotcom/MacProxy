@@ -13,8 +13,8 @@ COPY client /app/client
 RUN CGO_ENABLED=0 GOOS=linux go build -o /app/bin/macproxy-server /app/server
 RUN CGO_ENABLED=0 GOOS=linux go build -o /app/bin/macproxy-client /app/client
 
-# Final minimal image
-FROM alpine:latest
+# Final image using existing base to avoid pull timeouts
+FROM golang:1.23-alpine
 
 WORKDIR /app
 COPY --from=builder /app/bin/macproxy-server /app/macproxy-server

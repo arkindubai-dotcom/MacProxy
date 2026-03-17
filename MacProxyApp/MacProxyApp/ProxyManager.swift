@@ -2,22 +2,67 @@ import NetworkExtension
 import SwiftUI
 import Combine
 
+struct Config: Codable {
+    var serverAddress: String = "136.109.162.167:8080"
+    var rules: [String] = []
+}
+
+struct LogEntry: Identifiable, Codable, Equatable {
+    var id: UUID { UUID() }
+    let timestamp: Int64
+    let target: String
+    let action: String // "Proxy" or "Direct"
+    
+    var localTime: String {
+        let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter.string(from: date)
+    }
+    
+    var localizedAction: String {
+        return action == "Direct" ? "直连" : "代理"
+    }
+    
+    enum CodingKeys: String, CodingKey {
+        case timestamp, target, action
+    }
+}
+
 class ProxyManager: ObservableObject {
     @Published var isEnabled = false
     @Published var statusText = "未启动"
+    @Published var serverAddress: String = "" {
+        didSet { saveConfig() }
+    }
+    @Published var rulesText: String = "" {
+        didSet { saveConfig() }
+    }
+    @Published var logs: [LogEntry] = []
+    @Published var logStatus: String = "等待日志..."
     
     private var manager: NETransparentProxyManager?
     private var statusObserver: Any?
+    private var logTimer: Timer?
+    
+    private let configPath: URL = {
+        let groupContainer = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.arkin.demo.mcp")
+        return groupContainer?.appendingPathComponent(".macproxy_config.json") ?? 
+               FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".macproxy_config.json")
+    }()
     
     init() {
+        loadConfig()
         cleanupAndLoad()
         setupObserver()
+        startLogPolling()
     }
     
     deinit {
         if let observer = statusObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        logTimer?.invalidate()
     }
     
     func setupObserver() {
@@ -30,11 +75,80 @@ class ProxyManager: ObservableObject {
         }
     }
     
+    // MARK: - Persistence
+    
+    private func loadConfig() {
+        if let data = try? Data(contentsOf: configPath),
+           let config = try? JSONDecoder().decode(Config.self, from: data) {
+            self.serverAddress = config.serverAddress
+            self.rulesText = config.rules.joined(separator: "\n")
+        } else {
+            self.serverAddress = "136.109.162.167:8080"
+            self.rulesText = ""
+        }
+    }
+    
+    private func saveConfig() {
+        let rulesArr = rulesText.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let config = Config(serverAddress: serverAddress, rules: rulesArr)
+        if let data = try? JSONEncoder().encode(config) {
+            try? data.write(to: configPath)
+        }
+    }
+    
+    // MARK: - Traffic Logs (API Based)
+    
+    private func startLogPolling() {
+        logTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.pollLogs()
+        }
+    }
+    
+    private func pollLogs() {
+        guard let url = URL(string: "http://127.0.0.1:1081/logs") else { return }
+        
+        URLSession.shared.dataTask(with: url) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                if let error = error {
+                    self?.logStatus = "服务不可达: \(error.localizedDescription)"
+                    return
+                }
+                guard let data = data else { return }
+                do {
+                    let fetchedLogs = try JSONDecoder().decode([LogEntry].self, from: data)
+                    if self?.logs != fetchedLogs {
+                        self?.logs = fetchedLogs
+                    }
+                    self?.logStatus = "监控中 (API)"
+                } catch {
+                    self?.logStatus = "数据解析错误"
+                }
+            }
+        }.resume()
+    }
+    
+    func addRule(for domain: String) {
+        let cleanDomain = domain.components(separatedBy: ":").first ?? domain
+        if !rulesText.contains(cleanDomain) {
+            if rulesText.isEmpty {
+                rulesText = cleanDomain
+            } else {
+                rulesText += "\n" + cleanDomain
+            }
+        }
+    }
+    
+    func removeRule(for domain: String) {
+        let cleanDomain = domain.components(separatedBy: ":").first ?? domain
+        let lines = rulesText.components(separatedBy: .newlines)
+        rulesText = lines.filter { $0.trimmingCharacters(in: .whitespaces) != cleanDomain }.joined(separator: "\n")
+    }
+    
     // MARK: - System Proxy
     
-    /// Set or clear the macOS system SOCKS5 proxy on all active network services
     private func setSystemProxy(enabled: Bool) {
-        // Get list of active network services
         let listTask = Process()
         listTask.launchPath = "/usr/sbin/networksetup"
         listTask.arguments = ["-listallnetworkservices"]
@@ -44,7 +158,6 @@ class ProxyManager: ObservableObject {
         listTask.waitUntilExit()
         let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         
-        // Filter out the header line and disabled services (marked with *)
         let services = output.components(separatedBy: "\n")
             .dropFirst()
             .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -61,23 +174,19 @@ class ProxyManager: ObservableObject {
             try? t.run()
             t.waitUntilExit()
         }
-        print("[ProxyManager] System SOCKS5 proxy \(enabled ? "enabled" : "disabled") for: \(services.joined(separator: ", "))")
     }
     
     // MARK: - Setup
     
-    /// First remove any stale NETunnelProviderManager configs, then load NETransparentProxyManager
     func cleanupAndLoad() {
         NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, error in
             if let managers = managers, !managers.isEmpty {
-                print("Found \(managers.count) stale NETunnelProviderManager(s), removing...")
                 let group = DispatchGroup()
                 for m in managers {
                     group.enter()
                     m.removeFromPreferences { _ in group.leave() }
                 }
                 group.notify(queue: .main) {
-                    print("Stale configs removed. Loading NETransparentProxyManager...")
                     self?.loadManager()
                 }
             } else {
@@ -89,88 +198,50 @@ class ProxyManager: ObservableObject {
     func loadManager() {
         NETransparentProxyManager.loadAllFromPreferences { [weak self] managers, error in
             if let error = error {
-                print("[ERROR] loadAllFromPreferences: \(error)")
-                DispatchQueue.main.async {
-                    self?.statusText = "加载失败: \(error.localizedDescription)"
-                }
+                DispatchQueue.main.async { self?.statusText = "加载失败" }
                 return
             }
             
             let bundleID = "com.narkasa.demo.ProxyExtension"
-            print("[INFO] Found \(managers?.count ?? 0) NETransparentProxyManager(s)")
-            
             if let existingManager = managers?.first(where: {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == bundleID
             }) {
                 self?.manager = existingManager
-                print("[INFO] Using existing manager")
             } else {
-                print("[INFO] Creating new NETransparentProxyManager...")
                 let newManager = NETransparentProxyManager()
                 let config = NETunnelProviderProtocol()
                 config.providerBundleIdentifier = bundleID
                 config.serverAddress = "1.2.3.4"
                 config.providerConfiguration = ["mode": "transparent" as NSString]
                 newManager.protocolConfiguration = config
-                newManager.localizedDescription = "MacProxy Transparent Proxy"
+                newManager.localizedDescription = "MacProxy"
                 newManager.isEnabled = true
                 newManager.saveToPreferences { error in
-                    if let error = error {
-                        print("[ERROR] saveToPreferences: \(error)")
-                        DispatchQueue.main.async {
-                            self?.statusText = "保存配置失败: \(error.localizedDescription)"
-                        }
-                    } else {
-                        print("[INFO] Config saved. Reloading...")
-                        self?.loadManager()
-                    }
+                    if error == nil { self?.loadManager() }
                 }
             }
             self?.refreshStatus()
         }
     }
     
-    // MARK: - Toggle
-    
     func toggle() {
         if isEnabled { stop() } else { start() }
     }
     
     private func start() {
-        guard let manager = manager else {
-            print("[WARN] Manager not ready, reloading...")
-            loadManager()
-            return
-        }
-        
-        DispatchQueue.main.async { self.statusText = "正在请求启动..." }
-        
+        guard let manager = manager else { return }
+        DispatchQueue.main.async { self.statusText = "正在启动..." }
         manager.loadFromPreferences { [weak self] error in
-            if let error = error {
-                print("[ERROR] loadFromPreferences before start: \(error)")
-                DispatchQueue.main.async { self?.statusText = "加载配置失败" }
-                return
-            }
+            if error != nil { return }
             manager.isEnabled = true
             manager.saveToPreferences { error in
-                if let error = error {
-                    print("[ERROR] saveToPreferences before start: \(error)")
-                    DispatchQueue.main.async { self?.statusText = "保存配置失败" }
-                    return
-                }
+                if error != nil { return }
                 manager.loadFromPreferences { [weak self] _ in
                     do {
-                        print("[INFO] Starting VPN Tunnel...")
                         try manager.connection.startVPNTunnel()
-                        // Auto-enable system SOCKS5 proxy (for WebRTC leak prevention)
-                        DispatchQueue.global(qos: .utility).async {
-                            self?.setSystemProxy(enabled: true)
-                        }
+                        DispatchQueue.global(qos: .utility).async { self?.setSystemProxy(enabled: true) }
                     } catch {
-                        print("[ERROR] startVPNTunnel: \(error)")
-                        DispatchQueue.main.async {
-                            self?.statusText = "启动失败: \(error.localizedDescription)"
-                        }
+                        DispatchQueue.main.async { self?.statusText = "启动失败" }
                     }
                 }
             }
@@ -178,32 +249,22 @@ class ProxyManager: ObservableObject {
     }
     
     private func stop() {
-        DispatchQueue.main.async { self.statusText = "正在停止..." }
         manager?.connection.stopVPNTunnel()
-        // Auto-disable system SOCKS5 proxy
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            self?.setSystemProxy(enabled: false)
-        }
+        DispatchQueue.global(qos: .utility).async { [weak self] in self?.setSystemProxy(enabled: false) }
     }
-    
-    // MARK: - Status
     
     func refreshStatus() {
         guard let connection = manager?.connection else { return }
-        print("[STATUS] Connection status: \(connection.status.rawValue)")
         DispatchQueue.main.async {
             switch connection.status {
             case .connected:
                 self.isEnabled = true
-                self.statusText = "✅ 正在运行 (已拦截全局流量)"
+                self.statusText = "✅ 正在运行"
             case .connecting:
                 self.statusText = "🔄 正在连接..."
             case .disconnected:
                 self.isEnabled = false
                 self.statusText = "已停止"
-            case .disconnecting:
-                self.isEnabled = false
-                self.statusText = "正在断开..."
             case .invalid:
                 self.statusText = "配置无效"
             default:

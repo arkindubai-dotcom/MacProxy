@@ -12,8 +12,41 @@ private let log = OSLog(subsystem: "com.narkasa.demo.ProxyExtension", category: 
 
 class AppProxyProvider: NETransparentProxyProvider {
     
+    // MARK: - Rules Management
+    
+    private var proxyRules: [String] = []
+    private let configURL: URL? = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.arkin.demo.mcp")?
+        .appendingPathComponent(".macproxy_config.json")
+    
+    private func loadRules() {
+        guard let url = configURL, let data = try? Data(contentsOf: url) else { return }
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let rules = json["rules"] as? [String] {
+            self.proxyRules = rules.map { $0.lowercased().trimmingCharacters(in: .whitespaces) }
+                                   .map { $0.hasPrefix("*.") ? String($0.dropFirst(2)) : $0 }
+                                   .map { $0.hasPrefix(".") ? String($0.dropFirst(1)) : $0 }
+            os_log(.default, log: log, "Loaded %{public}d rules from shared config", self.proxyRules.count)
+        }
+    }
+    
+    private func shouldProxy(hostname: String) -> Bool {
+        let host = hostname.lowercased()
+        for rule in proxyRules {
+            if host == rule || host.hasSuffix("." + rule) {
+                return true
+            }
+        }
+        return false
+    }
+
     override func startProxy(options: [String : Any]?, completionHandler: @escaping (Error?) -> Void) {
         os_log(.default, log: log, "startProxy called")
+        loadRules()
+        
+        // Polling for rule updates
+        Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+            self?.loadRules()
+        }
         
         let settings = NETransparentProxyNetworkSettings(tunnelRemoteAddress: "1.2.3.4")
         
@@ -52,10 +85,11 @@ class AppProxyProvider: NETransparentProxyProvider {
         settings.excludedNetworkRules = [
             makeExcludeRule("127.0.0.0", prefix: 8),       // loopback
             makeExcludeRule("136.109.162.167", prefix: 32), // VPS itself (avoid loop)
-            makeExcludeRule("10.0.0.0", prefix: 8),         // RFC1918 class A
-            makeExcludeRule("172.16.0.0", prefix: 12),      // RFC1918 class B
-            makeExcludeRule("192.168.0.0", prefix: 16),     // RFC1918 class C (LAN)
-            makeExcludeRule("169.254.0.0", prefix: 16),     // link-local IPv4
+            makeExcludeRule("10.0.0.0", prefix: 8),
+            makeExcludeRule("172.16.0.0", prefix: 12),
+            makeExcludeRule("192.168.0.0", prefix: 16),
+            makeExcludeRule("169.254.0.0", prefix: 16),
+            makeExcludeRule("::1", prefix: 128),            // IPv6 loopback
         ]
         
         setTunnelNetworkSettings(settings) { error in
@@ -81,10 +115,15 @@ class AppProxyProvider: NETransparentProxyProvider {
             return false
         }
         
-        os_log(.default, log: log, "INTERCEPTED %{public}@:%{public}@", endpoint.hostname, endpoint.port)
+        let hostname = endpoint.hostname
+        if !shouldProxy(hostname: hostname) {
+            os_log(.default, log: log, "PASS-THROUGH (Direct): %{public}@:%{public}@", hostname, endpoint.port)
+            return false
+        }
         
-        // Connect to local Go Client via SOCKS5 (Go Client tunnels to remote VPS)
-        // createTCPConnection bypasses our own proxy to avoid interception loop
+        os_log(.default, log: log, "INTERCEPTED (Proxy): %{public}@:%{public}@", hostname, endpoint.port)
+        
+        // Connect to local Go Client via SOCKS5
         let socks5Endpoint = NWHostEndpoint(hostname: "127.0.0.1", port: "1080")
         let conn = createTCPConnection(to: socks5Endpoint, enableTLS: false, tlsParameters: nil, delegate: nil)
         

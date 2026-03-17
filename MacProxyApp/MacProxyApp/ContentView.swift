@@ -2,8 +2,6 @@
 //  ContentView.swift
 //  MacProxyApp
 //
-//  Created by Arkin Wang on 16/3/2026.
-//
 
 import SwiftUI
 
@@ -11,49 +9,131 @@ struct ContentView: View {
     @StateObject private var proxyManager = ProxyManager()
     
     var body: some View {
-        VStack(spacing: 20) {
-            Image(systemName: "network")
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-                .frame(width: 60, height: 60)
-                .foregroundColor(proxyManager.isEnabled ? .green : .gray)
-            
-            Text("Mac 全局高速代理")
-                .font(.headline)
-            
-            Text(proxyManager.statusText)
-                .foregroundColor(.secondary)
-            
-            Button(action: {
-                proxyManager.toggle()
-            }) {
-                Text(proxyManager.isEnabled ? "停止代理" : "开启全局代理")
-                    .padding(.horizontal, 40)
-                    .padding(.vertical, 10)
+        VStack(spacing: 0) {
+            // Header
+            VStack {
+                HStack(spacing: 15) {
+                    Image(systemName: "shield.fill")
+                        .resizable()
+                        .frame(width: 30, height: 35)
+                        .foregroundColor(proxyManager.isEnabled ? .cyan : .gray)
+                    
+                    VStack(alignment: .leading) {
+                        Text("MacProxy")
+                            .font(.headline)
+                        Text(proxyManager.statusText)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    
+                    Spacer()
+                    
+                    Button(action: {
+                        proxyManager.toggle()
+                    }) {
+                        Text(proxyManager.isEnabled ? "停止" : "启动")
+                            .frame(width: 60)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(proxyManager.isEnabled ? .red : .blue)
+                }
+                .padding()
+                
+                TextField("服务器地址 (IP:端口)", text: $proxyManager.serverAddress)
+                    .textFieldStyle(.roundedBorder)
+                    .padding(.horizontal)
+                    .padding(.bottom, 10)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(proxyManager.isEnabled ? .red : .blue)
+            .background(Color(NSColor.windowBackgroundColor))
             
             Divider()
             
-            VStack(alignment: .leading, spacing: 10) {
-                Label("流量去向: Docker Go 服务器", systemImage: "server.rack")
-                Label("传输协议: Yamux (多路复用)", systemImage: "bolt.fill")
-                Label("本地入口: 127.0.0.1:1080", systemImage: "door.left.hand.open")
+            // Tab View for Traffic Logs and Rules
+            TabView {
+                // Traffic Monitoring
+                VStack(spacing: 0) {
+                    HStack {
+                        Text("实时流量监控")
+                            .font(.caption.bold())
+                        Spacer()
+                        Text(proxyManager.logStatus)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        Text("(\(proxyManager.logs.count) 条记录)")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(8)
+                    .background(Color.secondary.opacity(0.05))
+                    
+                    List(proxyManager.logs) { log in
+                        HStack {
+                            Text(log.localTime)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundColor(.secondary)
+                                .frame(width: 60, alignment: .leading)
+                            
+                            Text(log.target)
+                                .font(.caption)
+                                .lineLimit(1)
+                            
+                            Spacer()
+                            
+                            // 显著区分分流标识
+                            Text(log.localizedAction)
+                                .font(.system(size: 10, weight: .bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(log.action == "Direct" ? Color.green.opacity(0.8) : Color.blue.opacity(0.8))
+                                .foregroundColor(.white)
+                                .cornerRadius(4)
+                            
+                            Button(action: {
+                                if log.action == "Direct" {
+                                    proxyManager.addRule(for: log.target)
+                                } else {
+                                    proxyManager.removeRule(for: log.target)
+                                }
+                            }) {
+                                Image(systemName: log.action == "Direct" ? "globe" : "text.badge.minus")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.plain)
+                            .help(log.action == "Direct" ? "加入代理列表" : "从代理中移除")
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .listStyle(.inset)
+                }
+                .tabItem {
+                    Label("流量监控", systemImage: "chart.bar.doc.horizontal")
+                }
+                
+                // Rules Editing
+                VStack(spacing: 0) {
+                    HStack {
+                        Text("代理规则 (每行一个域名, 命中则走代理)")
+                            .font(.caption.bold())
+                        Spacer()
+                    }
+                    .padding(8)
+                    .background(Color.secondary.opacity(0.05))
+                    
+                    TextEditor(text: $proxyManager.rulesText)
+                        .font(.system(.caption, design: .monospaced))
+                        .padding(5)
+                }
+                .tabItem {
+                    Label("代理规则", systemImage: "list.bullet.indent")
+                }
             }
-            .font(.caption)
-            .padding()
-            .background(Color.secondary.opacity(0.1))
-            .cornerRadius(8)
         }
-        .padding(40)
-        .frame(width: 400, height: 450)
+        .frame(width: 450, height: 600)
         .onAppear {
             proxyManager.refreshStatus()
         }
     }
 }
-
 
 #Preview {
     ContentView()
